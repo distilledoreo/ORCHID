@@ -69,7 +69,9 @@ async def handle(request, payload, service, store):
         return JSONResponse({'error': {'type': 'warming', 'message': 'The models are loading; retry in a few seconds'}},
                             status_code=503, headers={'Retry-After': '15'})
     include_usage = bool(getattr(parsed, 'include_usage', False))
-    committed = committer(store, project, thread, rid, parsed, payload)
+    # x-memory-private: a private (incognito) turn. Nothing of it enters the event store on disk.
+    private = request.headers.get('x-memory-private') == '1'
+    committed = None if private else committer(store, project, thread, rid, parsed, payload)
 
     cancel = threading.Event()  # Set when the client goes away: the generation stops where it is.
 

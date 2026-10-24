@@ -242,6 +242,21 @@ def test_http_json_and_sse_use_native_route_and_do_not_stream_compaction_probes(
     assert s.closed
 
 
+def test_private_turns_never_reach_the_event_store(tmp_path):
+    s, _ = service(tmp_path)
+    app = app_for(tmp_path, s)
+    with TestClient(app) as client:
+        for stream in (False, True):
+            reply = client.post('/v1/chat/completions', headers={**HEADERS, 'x-memory-private': '1', 'x-request-id': f'p{stream}'},
+                                json=payload(stream=stream))
+            assert reply.status_code == 200
+        assert app.state.store.list_events('specprefill-' + digest(['p', 't'])) == []
+        normal = client.post('/v1/chat/completions', headers={**HEADERS, 'x-memory-thread': 'u'},
+                             json=payload(messages=[{'role': 'user', 'content': 'Repeat the secret'}]))
+        assert normal.status_code == 200
+        assert app.state.store.list_events('specprefill-' + digest(['p', 'u']))
+
+
 @pytest.mark.parametrize('request_body', [payload(tools=[]), payload(temperature=1), payload(n=2),
     payload(max_tokens=99999), {'messages': [42]}, payload(messages=[{'role':'user','content':[] }])])
 def test_unsupported_requests_fail_before_loading_models(tmp_path, request_body):
