@@ -115,6 +115,7 @@ class NativeResources:
         """Elastic engine: keep `reserve_mib` of VRAM free (`drop`: the live conversation goes too)."""
         import queue
         import time
+
         from serve.server import EngineDied
         engine = self.engine
         if not engine.alive():
@@ -185,10 +186,63 @@ class NativeResources:
         from serve import server as strata
         if self._native is None:
             from serve.frontend import ChatTemplate
+            # fit_max_tokens=False: a max_tokens past the window is refused, as the gateway was built and
+            # measured with (Strata 0.2 turned it on by default, trimming it instead).
             self._native = strata.Service(self.engine, self.tok, ChatTemplate(self.template_path),
-                                          model_name=self.model_name, vision=self.vision)
+                                          model_name=self.model_name, vision=self.vision, fit_max_tokens=False)
         svc = self._native
         req = {**payload, 'model': svc.model}
+        cancel = cancel if cancel is not None else threading.Event()
+        # Tool-enabled replies are checked before the reply ends. Strata 0.2 returns undeclared tool
+        # attempts as prose, so text from the first tool-call marker on is held until the check passes;
+        # reasoning and the text before any marker stream as they come, as without tools.
+        guarded = bool(req.get('tools')) and strata.tool_choice_of(req.get('tool_choice'))[0] != 'none'
+        if not guarded:
+            return self._native_attempt(svc, req, on_text, cancel)
+        from .service import Cancelled
+        from .tool_repair import (
+            repair_request,
+            source_request,
+            unavailable_tools,
+            unverified_fetch_urls,
+        )
+        req = source_request(req)
+        discarded_usage = []
+        shown = ''  # Text the client already has from a discarded attempt.
+        for attempt in range(2):
+            if cancel.is_set():
+                raise Cancelled('The request was cancelled before generation')
+            # A repaired attempt is not streamed: its reply is delivered whole, after what was shown.
+            held = HeldText(on_text) if on_text and attempt == 0 else None
+            result = self._native_attempt(svc, req, held.feed if held else None, cancel)
+            message = result['choices'][0]['message']
+            unavailable = unavailable_tools(message, req['tools'])
+            unverified = unverified_fetch_urls(message, req)
+            if not unavailable and not unverified:
+                if cancel.is_set():
+                    raise Cancelled('The request was cancelled before the reply was delivered')
+                if discarded_usage:
+                    result['orchid_tool_repair'] = {'attempts': attempt + 1,
+                                                   'discarded_usage': discarded_usage}
+                if held:
+                    held.finish(message.get('content') or '')
+                elif on_text and message.get('content'):
+                    content = message['content']
+                    rest = content[len(shown):] if content.startswith(shown) else ('\n\n' if shown else '') + content
+                    if rest:
+                        on_text(rest)
+                return result
+            if held:
+                shown = held.sent
+            if attempt == 0:
+                discarded_usage.append(result.get('usage', {}))
+                req = repair_request(req, unavailable, unverified)
+                print('orchid: repairing a native reply with an unavailable tool or undiscovered page URL', file=sys.stderr)
+        raise RuntimeError('Model repeated an invalid tool request after one repair')
+
+    @staticmethod
+    def _native_attempt(svc, req, on_text, cancel):
+        from serve import server as strata
         messages, tools, kwargs = strata.openai_to_messages(req)
         if strata.tool_choice_of(req.get('tool_choice'))[0] == 'none':
             tools = None
@@ -198,7 +252,7 @@ class NativeResources:
         strata.check_request_sampling(req)
         maximum = int(req.get('max_completion_tokens') or req.get('max_tokens') or 0)
         ids, thinking, maximum = svc.prepare(messages, tools, kwargs, maximum, force=force, req=req)
-        chunks = strata.openai_chunks(svc, req, ids, thinking, tools, maximum, cancel or threading.Event(),
+        chunks = strata.openai_chunks(svc, req, ids, thinking, tools, maximum, cancel,
                                       force=force)
         if validator is not None:
             chunks = strata.structured_chunks(chunks, validator)
@@ -236,3 +290,50 @@ class NativeResources:
                 torch.cuda.empty_cache()
         except ImportError:
             pass
+
+
+class HeldText:
+    """Streams a tool-enabled reply's text while holding back anything that may be a tool-call
+    attempt written as prose (Strata 0.2 returns undeclared tools that way), so a repaired reply
+    never shows the client that XML. Reasoning passes straight through."""
+    MARKERS = ('<tool_call', '<function=')
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.sent = ''      # content the client has
+        self.pending = ''   # content held back
+        self.blocked = False
+
+    def feed(self, value, kind='content'):
+        if kind != 'content':
+            self.emit(value, kind)
+            return
+        self.pending += value
+        if self.blocked:
+            return
+        cut = min((i for i in (self.pending.find(m) for m in self.MARKERS) if i >= 0), default=-1)
+        if cut >= 0:
+            self.blocked = True
+        else:
+            # Keep a tail that could still grow into a marker.
+            cut = len(self.pending)
+            for marker in self.MARKERS:
+                for size in range(min(len(marker) - 1, len(self.pending)), 0, -1):
+                    if self.pending.endswith(marker[:size]):
+                        cut = min(cut, len(self.pending) - size)
+                        break
+        self._send(self.pending[:cut])
+        self.pending = self.pending[cut:]
+
+    def finish(self, content):
+        """After the check passed: deliver the rest of the reply's final text."""
+        if content.startswith(self.sent):
+            self._send(content[len(self.sent):])
+        elif not self.blocked:
+            self._send(self.pending)
+        self.pending = ''
+
+    def _send(self, text):
+        if text:
+            self.sent += text
+            self.emit(text)
