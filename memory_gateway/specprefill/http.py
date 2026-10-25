@@ -76,6 +76,9 @@ async def handle(request, payload, service, store):
     cancel = threading.Event()  # Set when the client goes away: the generation stops where it is.
 
     async def run(on_text=None):
+        if private:
+            return await asyncio.to_thread(service.complete, project, thread, rid, payload, on_text, committed, cancel,
+                                           private=True)
         return await asyncio.to_thread(service.complete, project, thread, rid, payload, on_text, committed, cancel)
 
     def start(coro):

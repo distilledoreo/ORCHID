@@ -730,12 +730,15 @@ class SpecPrefillService:
             yield piece, end - start
             start = end
 
-    def complete(self, project, thread, rid, payload, on_text=None, on_commit=None, cancel=None):
+    def complete(self, project, thread, rid, payload, on_text=None, on_commit=None, cancel=None, private=False):
         """One chat completion. project/thread name the thread explicitly; for the lean
         engine both may be None, and the thread is found from the history itself.
 
         `cancel` (set when the client goes away) stops the generation where it is, as the
         request timeout does; beyond queue_limit waiting requests, Busy.
+
+        `private` (x-memory-private): an incognito turn or a one-shot helper. It is answered natively and leaves
+        nothing on disk: no replay record, no thread, and its K/V is never parked to a session file.
         """
         with self._admission:
             if self.waiting >= self.options.queue_limit:
@@ -750,7 +753,7 @@ class SpecPrefillService:
         started = time.perf_counter()
         try:
             if self.options.lean:
-                result = self._complete_lean(project, thread, rid, payload, on_text, on_commit, cancel)
+                result = self._complete_lean(project, thread, rid, payload, on_text, on_commit, cancel, private)
             elif self.options.engine == 'native':
                 result = self._complete_native(payload, on_text, on_commit, cancel)
             else:
@@ -1120,17 +1123,28 @@ class SpecPrefillService:
         return sum(len(tok.encode(m['content'])) for m in request.messages)
 
     def _native_turn(self, key, rid, fingerprint, payload, request, reason, on_text, on_commit, cancel=None,
-                     anchor=None):
+                     anchor=None, private=False):
         """Answer with plain Flash-Next. The lean session and ledger are untouched:
         the next lean turn on this thread ingests whatever it hasn't seen."""
         resource = self._resources()
         self._student_off(resource)
         if cancel is not None and cancel.is_set():
             raise Cancelled('The request was cancelled before it started')
-        resume = self._hold_native(resource, anchor or key)
+        if private:
+            # Save the conversation the engine holds, then answer. This turn never becomes the held conversation,
+            # so its K/V is never written to a session file (those go to /dev/shm, then to disk).
+            self._park_native(resource)
+            resume = {}
+        else:
+            resume = self._hold_native(resource, anchor or key)
         result = resource.native(payload, on_text, cancel=cancel) if cancel is not None else resource.native(payload, on_text)
         result = {**result, 'orchid': {'engine': 'native', 'reason': reason, 'thread': key,
                                        **({'resume': resume} if resume else {})}}
+        if private:
+            self.native_owner = None
+            if on_commit:
+                on_commit(result)
+            return result
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO completions VALUES (?,?,?,?)',
                             (key, rid, fingerprint, json.dumps(result)))
@@ -1138,9 +1152,18 @@ class SpecPrefillService:
             on_commit(result)
         return result
 
-    def _complete_lean(self, project, thread, rid, payload, on_text=None, on_commit=None, cancel=None):
+    def _complete_lean(self, project, thread, rid, payload, on_text=None, on_commit=None, cancel=None, private=False):
         from .requests import identity, parse
         request = parse(payload, self.options.model_names)
+        if private:
+            # No replay lookup or record, no thread matching: nothing about this turn is kept.
+            if self.warming:
+                raise Warming('The models are loading; retry in a few seconds')
+            with self.lock:
+                if self.closed:
+                    raise RuntimeError('SpecPrefill service is closed')
+                return self._native_turn(digest(['private', rid, time.time_ns()]), rid, None, payload, request, 'private',
+                                         on_text, on_commit, cancel, private=True)
         if bool(project) != bool(thread):
             raise ValueError('Send both x-memory-project and x-memory-thread, or neither')
         if max(len(project or ''), len(thread or ''), len(rid or '')) > 512:
