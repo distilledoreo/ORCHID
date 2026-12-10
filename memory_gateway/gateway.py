@@ -269,7 +269,8 @@ def create_app(
         options = native_service.options
         window = options.elastic_window if (options.elastic_engine or options.engine == 'native') \
             else options.limits.student_context
-        images = getattr(native_service.resources, 'vision', None) is not None
+        images = (getattr(native_service.resources, 'vision', None) is not None
+                  or bool(getattr(native_service.resources, 'has_vision', False)))
         return options, window, images
 
     @app.get("/health")

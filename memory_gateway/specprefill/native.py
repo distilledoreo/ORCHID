@@ -12,6 +12,60 @@ from .core import compatible_ids
 from .student import Student
 
 
+def _add_strata_paths(root: Path):
+    for candidate in (root / 'terminal' / 'tools', root / 'terminal', root / 'tools', root):
+        s = str(candidate)
+        if candidate.is_dir() and s not in sys.path:
+            sys.path.insert(0, s)
+
+
+def _load_strata_tokenizer(st, directory: Path):
+    vocab = json.loads((directory / 'vocab.json').read_text(encoding='utf-8'))
+    tokens = [None] * len(vocab)
+    for text, index in vocab.items():
+        tokens[index] = text
+    merges = (directory / 'merges.txt').read_text(encoding='utf-8').split('\n')
+    types = json.loads((directory / 'token_type.json').read_text(encoding='utf-8'))
+    tcfg = {}
+    tjson = directory / 'tokenizer.json'
+    if tjson.is_file():
+        try:
+            tcfg = json.loads(tjson.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            tcfg = {}
+    try:
+        tok = st.Tokenizer(tokens, merges, types, tcfg.get('pre') or 'qwen35', tcfg.get('special_ids') or None)
+    except TypeError:
+        tok = st.Tokenizer(tokens, merges, types)
+    return tok, vocab
+
+
+def _load_student_strata_tokenizer(st, student_path):
+    """Build a fast strata_tokenizer.Tokenizer directly from a HF Qwen3.5 student tokenizer.json."""
+    desc = json.loads((Path(student_path) / 'tokenizer.json').read_text(encoding='utf-8'))
+    base = desc['model']['vocab']
+    added = desc.get('added_tokens') or []
+    size = max(max(base.values()) if base else -1, max((int(a['id']) for a in added), default=-1)) + 1
+    tokens = [None] * size
+    types = [1] * size
+    for text, idx in base.items():
+        tokens[int(idx)] = text
+    for a in added:
+        aid = int(a['id'])
+        tokens[aid] = a['content']
+        types[aid] = 3 if a.get('special') else 4
+    for i, t in enumerate(tokens):
+        if t is None:
+            tokens[i] = f'<|unused_{i}|>'
+    merges = [m if isinstance(m, str) else ' '.join(m) for m in desc['model']['merges']]
+    try:
+        tok = st.Tokenizer(tokens, merges, types, 'qwen35', None)
+    except TypeError:
+        tok = st.Tokenizer(tokens, merges, types)
+    allowed = {int(idx) for idx in base.values()} | {int(a['id']) for a in added}
+    return tok, allowed
+
+
 class NativeResources:
     def __init__(self, config_path, student_path, limits, log_path, *, archive_cache_bytes=8 * 1024**2,
                  lean=False, vram_reserve_mib=4096, sparse_keys=None, sparse_rows=None, kv=None,
@@ -26,20 +80,51 @@ class NativeResources:
         self.lean = lean
         cfg = json.loads(Path(config_path).read_text())
         root = Path(cfg['cwd'])
-        sys.path[:0] = [str(root), str(root / 'tools')]
+        _add_strata_paths(root)
         import strata_tokenizer as st
         from serve.server import StrataEngine, child_env
         directory = Path(cfg['tokenizer'])
-        vocab = json.loads((directory / 'vocab.json').read_text())
-        tokens = [None] * len(vocab)
-        for text, index in vocab.items():
-            tokens[index] = text
-        self.tok = st.Tokenizer(tokens, (directory / 'merges.txt').read_text().split('\n'),
-                               json.loads((directory / 'token_type.json').read_text()))
+        self.tok, vocab = _load_strata_tokenizer(st, directory)
+        self.student_tok = self.tok
         template = directory / 'chat_template.jinja'
-        self.template_path = template if template.exists() else root / 'serve' / 'chat_template.jinja'
+        if not template.exists():
+            for cand in (root / 'terminal' / 'serve' / 'chat_template.jinja', root / 'serve' / 'chat_template.jinja'):
+                if cand.exists():
+                    template = cand
+                    break
+        self.template_path = template
         self.model_name = cfg.get('model_name', 'qwen3.8-flash-next')
+        self.is_inkling = (cfg.get('arch') == 'inkling2_loop'
+                           or Path(str(cfg.get('exe', ''))).name.lower().startswith('strata-inkling'))
         self._native = None
+        if self.is_inkling:
+            # Inkling-2-Mini runs on its own dedicated shape engine (strata-inkling) with in-process Vision
+            # and DFlash 2. The student stays on GPU 0 (parent CUDA_VISIBLE_DEVICES) while strata-inkling
+            # runs on GPU 1 (cfg['env']), so no elastic VRAM sharing is needed.
+            self.elastic = None
+            elastic = None
+            args = list(cfg['args'])
+            self.has_vision = '--vision' in args
+            env = child_env(cfg)
+            self.vision = None
+            self.engine = StrataEngine(cfg['exe'], args, cwd=cfg['cwd'], log=str(log_path), env=env)
+            if native_only:
+                self.student = self.selector = self.target = self.summarize = None
+                return
+            try:
+                self.student_tok, allowed = _load_student_strata_tokenizer(st, student_path)
+                self.student = CachedStudent(Student(student_path, allowed), block=2048 if lean else 1024,
+                                             sparse_keys=sparse_keys if lean else None,
+                                             sparse_rows=sparse_rows if lean else None)
+                self.selector = self.student if lean else AdaptiveSelector(self.student)
+                self.target = NativeTarget(self.engine, stop_ids=(200006, 199999))
+                self.summarize = NativeSummarizer(self.target, self.tok, context_limit=limits.target_context)
+            except BaseException:
+                self.engine.close()
+                raise
+            return
+
+        self.has_vision = False
         args = [a for a in cfg['args'] if a not in ('--selected-prefill', '--selected-prefix-cache')]
         # Native only (SpecPrefill off): plain Flash-Next with its whole window, no student.
         window = native_window if native_only else elastic['window'] if elastic else limits.target_context
@@ -100,6 +185,12 @@ class NativeResources:
     def session(self, path, system, limits):
         if getattr(self, "lean", False):
             from .spec_session import SpecSession
+            if self.is_inkling:
+                if Path(path).exists() or Path(path).with_suffix('.json').exists():
+                    return SpecSession.restore(path, self.student_tok, self.student, self.target,
+                                               target_tok=self.tok, dialect='inkling')
+                return SpecSession(self.student_tok, self.student, self.target, system=system, limits=limits,
+                                   checkpoint=path, target_tok=self.tok, dialect='inkling')
             if Path(path).exists() or Path(path).with_suffix('.json').exists():
                 return SpecSession.restore(path, self.tok, self.student, self.target)
             return SpecSession(self.tok, self.student, self.target, system=system, limits=limits,
@@ -149,6 +240,8 @@ class NativeResources:
 
     def save_target(self, path):
         """Write the engine's current conversation (a thread's Flash-Next K/V) to a session file."""
+        if getattr(self, 'is_inkling', False):
+            return None
         from serve.server import EngineDied, SessionRefused
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -161,6 +254,8 @@ class NativeResources:
 
     def restore_target(self, path):
         """Load a thread's saved Flash-Next K/V, so its next prompt is read from where it stopped."""
+        if getattr(self, 'is_inkling', False):
+            return None
         from serve.server import EngineDied, SessionRefused
         if not Path(path).exists():
             return None

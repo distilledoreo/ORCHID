@@ -21,9 +21,11 @@ from .http import committer, failure
 
 def strata_modules(config_path):
     """(serve.responses, serve.frontend) from the Strata checkout the config names."""
-    root = json.loads(Path(config_path).read_text())['cwd']
-    if root not in sys.path:
-        sys.path.insert(0, root)
+    root = Path(json.loads(Path(config_path).read_text())['cwd'])
+    for candidate in (root / 'terminal' / 'tools', root / 'terminal', root / 'tools', root):
+        s = str(candidate)
+        if candidate.is_dir() and s not in sys.path:
+            sys.path.insert(0, s)
     from serve import frontend, responses
     return responses, frontend
 

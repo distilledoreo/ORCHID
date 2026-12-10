@@ -142,8 +142,11 @@ class Source:
 
 
 class SpecSession:
-    def __init__(self, tokenizer, student, target, *, system, limits=None, checkpoint=None):
+    def __init__(self, tokenizer, student, target, *, system, limits=None, checkpoint=None,
+                 target_tok=None, dialect='qwen'):
         self.tok, self.student, self.target = tokenizer, student, target
+        self.target_tok = target_tok or tokenizer
+        self.dialect = dialect
         self.limits = limits or SpecLimits()
         self.system = system
         self.checkpoint = Path(checkpoint) if checkpoint else None
@@ -158,11 +161,12 @@ class SpecSession:
         self.delivered_at = {}  # chunk -> target position of its latest rendering
         self.turn = 0
         self.pending_new = 0
-        self.history = []  # (query ids, reply ids) per completed turn
+        self.history = []  # (query ids, reply ids) per completed turn (student IDs)
+        self.target_history = []  # (target query ids, target reply ids) when cross-tokenizer
         self.events = []
         self.target_generation = 0
         self.student_ids = self._frame('system', system)
-        self.target_ids = self._frame('system', system)
+        self.target_ids = self._t_frame('system', system)
         self._sep = self._encode('…\n')
         self._open = self._encode('<|im_start|>user\n', True) + self._encode('Relevant excerpts:\n')
         self._close = self._encode('<|im_end|>\n', True)
@@ -214,6 +218,95 @@ class SpecSession:
         stop = set(getattr(self.target, 'stop_ids', (248044, 248046)))
         suffix = [] if ids and ids[-1] in stop else self._encode('<|im_end|>', True)
         return list(ids) + suffix + self._encode('\n')
+
+    # ----- target-dialect framing (cross-tokenizer support for Inkling-2-Mini) -----
+    @property
+    def _is_inkling(self):
+        return getattr(self, 'dialect', 'qwen') == 'inkling'
+
+    def _t_encode(self, text, special=False):
+        return list(self.target_tok.encode(text, parse_special=special))
+
+    def _t_frame(self, role, text):
+        if not self._is_inkling:
+            return self._frame(role, text)
+        rtok = {'system': '<|message_system|>', 'user': '<|message_user|>',
+                'assistant': '<|message_model|>'}.get(role, '<|message_user|>')
+        out = (self._t_encode(f'{rtok}<|content_text|>', True)
+               + self._t_encode(text)
+               + self._t_encode('<|end_message|>', True))
+        if role == 'system':
+            out += (self._t_encode('<|message_system|><|content_text|>', True)
+                    + self._t_encode('Thinking effort level: 0')
+                    + self._t_encode('<|end_message|>', True))
+        return out
+
+    def _t_query(self, question, thinking=False):
+        if not self._is_inkling:
+            return self._query(question, thinking)
+        opening = '<|message_model|><|content_thinking|>' if thinking else '<|message_model|><|content_text|>'
+        return (self._t_encode('<|message_user|><|content_text|>', True)
+                + self._t_encode(question)
+                + self._t_encode('<|end_message|>' + opening, True))
+
+    def _t_reply(self, ids):
+        if not self._is_inkling:
+            return self._reply(ids)
+        stop = set(getattr(self.target, 'stop_ids', (200006, 199999)))
+        if ids and ids[-1] in stop:
+            return list(ids)
+        return list(ids) + self._t_encode('<|end_message|><|content_model_end_sampling|>', True)
+
+    def _s_reply_from_target(self, output):
+        if not self._is_inkling:
+            return self._reply(output)
+        raw = self.target_tok.decode(output)
+        clean = re.sub(r'<\|[^>]+\|>', '', raw).strip()
+        return self._encode(clean) + self._encode('<|im_end|>\n', True)
+
+    def _t_render(self, keys, lead=()):
+        if not self._is_inkling:
+            return self._render(keys, lead)
+        if not keys and not lead:
+            return [], {'chunk_tokens': 0, 'framing_tokens': 0}
+        parts = ['Relevant excerpts:\n']
+        if lead:
+            parts.append(self.tok.decode(lead))
+        by_source = {}
+        for key in sorted(keys):
+            by_source.setdefault(key[0], []).append(key[1])
+        body_toks = 0
+        for index, numbers in by_source.items():
+            source = self.sources[index]
+            latest = max(s.version for s in self.sources if s.path == source.path)
+            status = '' if source.version == latest else f', superseded by v{latest}'
+            parts.append(f'[{source.path} v{source.version}{status}]\n')
+            for i, c in enumerate(numbers):
+                a, b = source.bounds[c]
+                starts_run = i == 0 or c != numbers[i - 1] + 1
+                if i and starts_run:
+                    parts.append('…\n')
+                anchor = source.anchors[c] if source.anchors and starts_run else None
+                if anchor and anchor[0] < a:
+                    parts.append(self.tok.decode(source.ids[anchor[0]:anchor[1]]) + '…\n')
+                piece_text = self.tok.decode(source.ids[a:b])
+                parts.append(piece_text)
+                body_toks += len(self._t_encode(piece_text))
+            parts.append('…\n')
+        text = ''.join(parts)
+        ids = (self._t_encode('<|message_user|><|content_text|>', True)
+               + self._t_encode(text)
+               + self._t_encode('<|end_message|>', True))
+        return ids, {'chunk_tokens': body_toks, 'framing_tokens': max(0, len(ids) - body_toks)}
+
+    def _t_with_evidence(self, evidence, query):
+        if not self._is_inkling:
+            return self._with_evidence(evidence, query)
+        user_open = self._t_encode('<|message_user|><|content_text|>', True)
+        end_msg = self._t_encode('<|end_message|>', True)
+        if not evidence or query[:len(user_open)] != user_open or evidence[-len(end_msg):] != end_msg:
+            return evidence + query
+        return evidence[:-len(end_msg)] + self._t_encode('\n') + query[len(user_open):]
 
     # ----- sources -------------------------------------------------------
     def chunks(self, index):
@@ -712,7 +805,7 @@ class SpecSession:
             return evidence + query
         return evidence[:len(evidence) - len(self._close)] + self._encode('\n') + query[len(user):]
 
-    def _generate(self, scores, keys, question, query, maximum, prefix=(), ephemeral=()):
+    def _generate(self, scores, keys, question, query, maximum, prefix=(), ephemeral=(), target_query=None):
         """One target call on the current transcript plus evidence.
 
         ``keys`` are committed: they stay in the transcript. ``ephemeral`` chunks
@@ -721,33 +814,39 @@ class SpecSession:
         re-reads only this turn's question and reply.
         Returns (transcript before the reply, output, prompt evidence, cost, rebuilt).
         """
-        committed, cost = self._render(keys, list(getattr(self, '_note', [])) + list(self._manifest(question)))
+        t_query = query if target_query is None else target_query
+        committed, cost = self._t_render(keys, list(getattr(self, '_note', [])) + list(self._manifest(question)))
         evidence = committed
         if ephemeral:
-            extra, extra_cost = self._render(ephemeral)
-            body = extra[len(self._open):len(extra) - len(self._close)]
-            evidence = (committed[:len(committed) - len(self._close)] + body + self._close if committed
-                        else extra)
-            cost = {k: cost[k] + extra_cost[k] for k in cost}
+            if self._is_inkling:
+                evidence, cost = self._t_render(list(keys) + list(ephemeral),
+                                                list(getattr(self, '_note', [])) + list(self._manifest(question)))
+            else:
+                extra, extra_cost = self._render(ephemeral)
+                body = extra[len(self._open):len(extra) - len(self._close)]
+                evidence = (committed[:len(committed) - len(self._close)] + body + self._close if committed
+                            else extra)
+                cost = {k: cost[k] + extra_cost[k] for k in cost}
         rebuilt = False
-        if len(self.target_ids) + len(evidence) + len(query) + maximum > self.limits.target_context:
+        if len(self.target_ids) + len(evidence) + len(t_query) + maximum > self.limits.target_context:
             if scores is None:  # A verbatim turn that still needs a rebuild: the student scores now.
                 prompt = self.student_ids + query
                 scores = self.student.trace(prompt, 1.0)['scores']
             self._rebuild_target(scores, list(keys) + list(ephemeral), question,
-                                 reserve=len(evidence) + len(query) + maximum)
+                                 reserve=len(evidence) + len(t_query) + maximum)
             rebuilt = True
-        target_prompt = self.target_ids + self._with_evidence(evidence, query)
+        target_prompt = self.target_ids + self._t_with_evidence(evidence, t_query)
         output = list(self.target(target_prompt + list(prefix), maximum - len(prefix)))
         if not output or len(output) > maximum - len(prefix):
             raise ValueError('Invalid target output length')
-        return self.target_ids + self._with_evidence(committed, query), list(prefix) + output, evidence, cost, rebuilt
+        return self.target_ids + self._t_with_evidence(committed, t_query), list(prefix) + output, evidence, cost, rebuilt
 
     # ----- answering -----------------------------------------------------
     def answer(self, question, *, maximum=None, fresh=(), thinking=False, broad=None):
         maximum = maximum or self.limits.answer_tokens
         started = time.perf_counter()
         query = self._query(question, thinking)
+        target_query = self._t_query(question, thinking)
         new_tokens, self.pending_new = self.pending_new, 0
         self._ensure_student_room(len(query) + maximum)
         prompt = self.student_ids + query
@@ -820,14 +919,15 @@ class SpecSession:
         try:
             for attempt in range(1 + (limits.patch_files if limits.patch_tokens else 0)):
                 watch = None
-                if limits.patch_tokens and attempt < limits.patch_files and maximum > 1:
+                if limits.patch_tokens and not self._is_inkling and attempt < limits.patch_files and maximum > 1:
                     watch = grounding.Watch(self.tok, self.target, prefix=prefix, grounded=done,
                                             write=write if attempt == 0 else None, lines=limits.patch_draft_lines,
                                             thinking=thinking)
                     self.target.on_token = watch
                 try:
                     target_prompt, output, evidence, cost, again = self._generate(
-                        scores, chosen + refreshed, question, query, maximum, prefix, ephemeral=extra)
+                        scores, chosen + refreshed, question, query, maximum, prefix, ephemeral=extra,
+                        target_query=target_query)
                 finally:
                     if watch:
                         self.target.on_token = watch.downstream
@@ -854,14 +954,18 @@ class SpecSession:
             self.target_ids, self.delivered, self.target_generation, self.delivered_at = saved
             self.pending_new += new_tokens
             raise
-        reply = self._reply(output)
+        target_reply = self._t_reply(output)
+        student_reply = self._s_reply_from_target(output)
         self.delivered.update(chosen + refreshed)
-        committed_at = len(target_prompt) - len(query) - len(self._render(chosen + refreshed)[0])
+        committed_at = len(target_prompt) - len(target_query) - len(self._t_render(chosen + refreshed)[0])
         for key in chosen + refreshed:
             self.delivered_at[key] = max(0, committed_at)
-        self.target_ids = target_prompt + reply
-        self.student_ids = prompt + reply
-        self.history.append((query, reply))
+        self.target_ids = target_prompt + target_reply
+        self.student_ids = prompt + student_reply
+        self.history.append((query, student_reply))
+        if self._is_inkling:
+            self.target_history.append((target_query, target_reply))
+        reply = target_reply
         self.turn += 1
         self.last_answer = {'question': question, 'output_ids': list(output), 'turn': self.turn,
                             'maximum': maximum}
@@ -893,18 +997,19 @@ class SpecSession:
         rare because the target only holds the selected fraction.
         """
         limits = self.limits
-        recent = [q + r for q, r in self.history[-limits.rebuild_turns:]]
-        base = self._frame('system', self.system)
+        recent_src = self.target_history if self._is_inkling else self.history
+        recent = [q + r for q, r in recent_src[-limits.rebuild_turns:]]
+        base = self._t_frame('system', self.system)
         room = (min(int(limits.target_context * limits.rebuild_fill), limits.target_context - reserve)
                 - len(base) - sum(map(len, recent)) - len(self._open) - len(self._close))
         self.delivered = set()
         skip = set(chosen)
         ranked = [(s, k) for s, k in self._candidates(scores, question) if k not in skip]
         keep = self._choose(ranked, max(0, room))
-        evidence, _ = self._render(keep)
+        evidence, _ = self._t_render(keep)
         while keep and len(evidence) > room:  # Headers and gap markers count too.
             keep.pop()
-            evidence, _ = self._render(keep)
+            evidence, _ = self._t_render(keep)
         self.target_ids = base + evidence + [t for turn in recent for t in turn]
         self.delivered = set(keep)
         self.delivered_at = {k: len(base) for k in keep}
@@ -936,14 +1041,14 @@ class SpecSession:
         os.replace(tmp, self.checkpoint)
 
     @classmethod
-    def restore(cls, path, tokenizer, student, target):
+    def restore(cls, path, tokenizer, student, target, *, target_tok=None, dialect='qwen'):
         path, store = Path(path), None
         if path.suffix == '.sqlite3':
             legacy = path.with_suffix('.json')
             if not path.exists() and legacy.exists():
                 # One-time migration from the whole-file JSON checkpoint; the old file is
                 # kept (renamed), not deleted.
-                obj = cls.restore(legacy, tokenizer, student, target)
+                obj = cls.restore(legacy, tokenizer, student, target, target_tok=target_tok, dialect=dialect)
                 obj.checkpoint = path
                 obj._save()
                 legacy.rename(legacy.with_name(legacy.name + '.migrated'))
@@ -957,6 +1062,8 @@ class SpecSession:
             raise ValueError('Unrecognized SpecSession checkpoint')
         obj = cls.__new__(cls)
         obj.tok, obj.student, obj.target = tokenizer, student, target
+        obj.target_tok = target_tok or tokenizer
+        obj.dialect = state.get('dialect', dialect)
         obj.limits = SpecLimits(**state['limits'])
         obj.system, obj.checkpoint = state['system'], Path(path)
         obj.sources = [Source(**{**s, 'bounds': [tuple(b) for b in s['bounds']],
@@ -966,6 +1073,7 @@ class SpecSession:
         obj.delivered_at = {tuple(k): v for k, v in state.get('delivered_at', [])}
         obj.pos = {tuple(k): v for k, v in state['pos']}
         obj.history = [(q, r) for q, r in state['history']]
+        obj.target_history = [(q, r) for q, r in state.get('target_history', [])]
         obj.events = state['events']
         for key in ('turn', 'pending_new', 'student_ids', 'target_ids', 'target_generation',
                     'student_rollouts', 'last_answer'):
@@ -988,12 +1096,14 @@ class SpecSession:
         return obj
 
     def snapshot(self):
-        return {'format': SNAPSHOT_FORMAT, 'system': self.system, 'events': self.events[-64:],
+        return {'format': SNAPSHOT_FORMAT, 'dialect': getattr(self, 'dialect', 'qwen'),
+                'system': self.system, 'events': self.events[-64:],
                 'last_answer': self.last_answer,
                 'limits': asdict(self.limits), 'turn': self.turn,
                 'sources': [asdict(s) for s in self.sources],
                 'delivered': sorted(list(k) for k in self.delivered),
                 'history': [[q, r] for q, r in self.history],
+                'target_history': [[q, r] for q, r in getattr(self, 'target_history', ())],
                 'student_ids': self.student_ids, 'target_ids': self.target_ids,
                 'target_generation': self.target_generation, 'pending_new': self.pending_new,
                 'pos': sorted([list(k), v] for k, v in self.pos.items()),

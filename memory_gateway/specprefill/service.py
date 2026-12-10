@@ -614,14 +614,38 @@ class SpecPrefillService:
         # The prompt already closes thinking; drop a redundant empty block.
         return re.sub(r'^\s*<think>\s*</think>\s*', '', text)
 
+    @staticmethod
+    def _split_inkling(raw):
+        """Extract (reasoning, answer) from Inkling-2-Mini channel-tagged output."""
+        reason_parts, text_parts = [], []
+        mode = 'text'
+        for part in re.split(r'(<\|[^>]+\|>)', raw):
+            if not part:
+                continue
+            if part == '<|content_thinking|>':
+                mode = 'think'
+            elif part in ('<|content_text|>', '<|content_tool_error|>'):
+                mode = 'text'
+            elif part in ('<|end_message|>', '<|content_model_end_sampling|>', '<|endoftext|>', '<|message_model|>'):
+                continue
+            elif part.startswith('<|') and part.endswith('|>'):
+                continue
+            else:
+                (reason_parts if mode == 'think' else text_parts).append(part)
+        return ''.join(reason_parts).strip() or None, ''.join(text_parts).lstrip('\n')
+
     def _result(self, session, output, rid, key, tools=False, text=None, stopped=False, thinking=False):
         event = next((e for e in reversed(session.events) if e['kind'] == 'answer'), {})
         prompt = event.get('target_tokens', 0)
         whole = getattr(session, 'conversation_tokens', prompt) if self.options.lean else prompt
         maximum = (session.last_answer or {}).get('maximum', session.limits.answer_tokens)
         ended = stopped or output[-1] in getattr(session.target, 'stop_ids', ())
-        full = self._text(session.tok, output)
-        reasoning, answer = split_reasoning(full) if thinking else (None, full)
+        out_tok = getattr(session, 'target_tok', session.tok)
+        if getattr(session, 'dialect', 'qwen') == 'inkling':
+            reasoning, answer = self._split_inkling(out_tok.decode(output))
+        else:
+            full = self._text(out_tok, output)
+            reasoning, answer = split_reasoning(full) if thinking else (None, full)
         message = {'role': 'assistant', 'content': answer if text is None else text}
         if reasoning:
             message['reasoning_content'] = reasoning
@@ -1062,7 +1086,12 @@ class SpecPrefillService:
         text = template.render([{'role': 'system', 'content': system}, {'role': 'user', 'content': '.'}],
                                tools=functions(tools) or None, add_generation_prompt=False, **settings)
         head, end = '<|im_start|>system\n', text.find('<|im_end|>\n<|im_start|>user')
-        return text[len(head):end] if text.startswith(head) and end > 0 else system
+        if text.startswith(head) and end > 0:
+            return text[len(head):end]
+        ink_head, ink_end = '<|message_system|><|content_text|>', text.find('<|end_message|>')
+        if text.startswith(ink_head) and ink_end > 0:
+            return text[len(ink_head):ink_end]
+        return system
 
     @staticmethod
     def _matches(hashes, roles, ledger):
@@ -1391,13 +1420,26 @@ class SpecPrefillService:
             target.abort = cancel
             target.sampling = request.sampling or None
 
+            out_tok = getattr(session, 'target_tok', session.tok)
+            inkling_stream_mode = ['think' if thinking else 'text']
+
             def token(token_id):
                 if token_id in getattr(target, 'stop_ids', ()):
                     return
-                raw = session.tok.token_bytes(token_id)
+                raw = out_tok.token_bytes(token_id)
                 if raw.startswith(b'<|') and raw.endswith(b'|>'):
+                    if getattr(session, 'dialect', 'qwen') == 'inkling':
+                        if raw == b'<|content_thinking|>':
+                            inkling_stream_mode[0] = 'think'
+                        elif raw in (b'<|content_text|>', b'<|content_tool_error|>'):
+                            inkling_stream_mode[0] = 'text'
                     return
-                deliver(decoder.decode(raw))
+                piece = decoder.decode(raw)
+                if getattr(session, 'dialect', 'qwen') == 'inkling' and inkling_stream_mode[0] == 'think':
+                    if on_text and piece:
+                        on_text(piece, 'reasoning')
+                    return
+                deliver(piece)
                 if stop.hit:
                     target.cancel.set()
             target.on_token = token if on_text or request.stop else None
@@ -1409,8 +1451,12 @@ class SpecPrefillService:
                 output = session.answer(question, maximum=maximum, fresh=fresh, thinking=thinking, broad=broad)
                 self.target_owner = key
                 if target.on_token is None:
-                    full = self._text(session.tok, output)
-                    stop.feed(split_reasoning(full)[1] if thinking else full, final=True)
+                    if getattr(session, 'dialect', 'qwen') == 'inkling':
+                        _, ans = self._split_inkling(out_tok.decode(output))
+                        stop.feed(ans, final=True)
+                    else:
+                        full = self._text(out_tok, output)
+                        stop.feed(split_reasoning(full)[1] if thinking else full, final=True)
                 else:
                     deliver(decoder.decode(b'', final=True), final=True)
             finally:

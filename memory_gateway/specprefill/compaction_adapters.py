@@ -40,8 +40,10 @@ class AdaptiveSelector:
 class NativeTarget:
     stop_ids = (248044, 248046)
 
-    def __init__(self, engine):
+    def __init__(self, engine, stop_ids=None):
         self.engine = engine
+        if stop_ids is not None:
+            self.stop_ids = tuple(stop_ids)
         self.last = None
         self.on_token = None
         # Per-request settings the caller may set: engine sampling (greedy when
