@@ -29,19 +29,33 @@ def initialize_index(connection):
             index_id TEXT NOT NULL, vector_json TEXT NOT NULL,
             PRIMARY KEY(event_id, view_start, index_id));
     """)
-    # event_id is UNINDEXED in the FTS table: a join on it scans the whole index once per
-    # document (quadratic; 40K events took over 20 minutes at startup). NOT IN reads it once.
-    connection.execute("""INSERT INTO raw_events_fts(event_id, text)
-        SELECT d.event_id, d.text FROM raw_event_documents d
-        WHERE d.event_id NOT IN (SELECT event_id FROM raw_events_fts)""")
+    connection.execute("CREATE TABLE IF NOT EXISTS raw_index_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+    # Startup used to re-read every document, the whole FTS content and every event (1.4 GB on a 1.6 GB
+    # database: 10 minutes on a slow disk) just to find nothing new. Documents and their FTS rows are written
+    # together, so equal counts (two small index/shadow-table scans) mean the FTS copy is complete.
+    documents = connection.execute("SELECT count(*) FROM raw_event_documents").fetchone()[0]
+    indexed = connection.execute("SELECT count(*) FROM raw_events_fts_docsize").fetchone()[0]
+    if documents != indexed:
+        # event_id is UNINDEXED in the FTS table: a join on it scans the whole index once per
+        # document (quadratic; 40K events took over 20 minutes at startup). NOT IN reads it once.
+        connection.execute("""INSERT INTO raw_events_fts(event_id, text)
+            SELECT d.event_id, d.text FROM raw_event_documents d
+            WHERE d.event_id NOT IN (SELECT event_id FROM raw_events_fts)""")
+    # Events up to the remembered rowid were all checked at an earlier start; later ones are indexed as they
+    # arrive (index_event_fail_open), so only events after it can be missing.
+    row = connection.execute("SELECT value FROM raw_index_state WHERE key='events_rowid'").fetchone()
+    checked = row[0] if row else 0
     while True:
         rows = connection.execute("""SELECT e.* FROM events e
             LEFT JOIN raw_event_documents d ON d.event_id=e.id
-            WHERE e.privacy_class='normal' AND d.event_id IS NULL LIMIT 256""").fetchall()
+            WHERE e.rowid > ? AND e.privacy_class='normal' AND d.event_id IS NULL LIMIT 256""", (checked,)).fetchall()
         if not rows:
             break
         for row in rows:
             index_event(connection, dict(row))
+    last = connection.execute("SELECT max(rowid) FROM events").fetchone()[0] or 0
+    connection.execute("INSERT INTO raw_index_state(key, value) VALUES ('events_rowid', ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (last,))
 
 
 def index_event(connection, event):
