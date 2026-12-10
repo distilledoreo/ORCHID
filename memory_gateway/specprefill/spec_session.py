@@ -228,6 +228,10 @@ class SpecSession:
         return list(self.target_tok.encode(text, parse_special=special))
 
     def _t_frame(self, role, text):
+        if self.dialect == 'qwen4' and role == 'system':
+            # Keep a fixed effort header so thinking changes can reuse the target
+            # prefix. The per-turn query opens or closes the think block.
+            return self._frame('system', 'Reasoning effort is set to high.') + self._frame(role, text)
         if not self._is_inkling:
             return self._frame(role, text)
         rtok = {'system': '<|message_system|>', 'user': '<|message_user|>',
@@ -242,6 +246,11 @@ class SpecSession:
         return out
 
     def _t_query(self, question, thinking=False):
+        if self.dialect == 'qwen4':
+            opening = '<|im_start|>assistant\n<think>'
+            if not thinking:
+                opening += '</think>'
+            return self._frame('user', question) + self._t_encode(opening, True)
         if not self._is_inkling:
             return self._query(question, thinking)
         opening = '<|message_model|><|content_thinking|>' if thinking else '<|message_model|><|content_text|>'

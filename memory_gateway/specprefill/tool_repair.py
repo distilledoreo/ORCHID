@@ -167,6 +167,38 @@ def source_request(request):
         'specific address was not found; it does not establish a website outage.')
 
 
+def _plain_history(messages):
+    """The conversation with tool calls dropped and results kept as plain text, so a tool-free reply has no call
+    format (or note about one) to copy."""
+    names, out = {}, []
+    for message in messages:
+        role = message.get('role')
+        if role == 'assistant' and message.get('tool_calls'):
+            for call in message['tool_calls']:
+                names[call.get('id')] = (call.get('function') or {}).get('name', 'tool')
+            text = (message.get('content') or '').strip()
+            if text:
+                out.append({'role': 'assistant', 'content': text})
+        elif role == 'tool':
+            content = message.get('content')
+            content = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            out.append({'role': 'user', 'content': f"Information found by {names.get(message.get('tool_call_id'), 'a lookup')}:\n{content}"})
+        else:
+            out.append(dict(message))
+    return out
+
+
+def answer_request(request):
+    """The last resort after two invalid drafts: the same history as text, no tools, an answer from what is there."""
+    notice = ('Final reply: two drafts requested tools or page addresses that cannot run; neither was shown and nothing '
+              'from them was executed. Nothing else can be looked up or opened now. Write your final answer to the user '
+              'in plain words from the conversation and the information already found above, and say plainly what is '
+              'still unverified. Do not say you will check, try, look up or open anything else.')
+    plain = {**request, 'messages': _plain_history(request.get('messages') or [])}
+    plain.pop('tools', None)
+    return {**_instruct(plain, notice), 'tool_choice': 'none'}
+
+
 def repair_request(request, names=(), urls=()):
     """A new prompt, leaving the client's history and declared tool set untouched."""
     problem = ('A rejected draft attempted unavailable tool name(s) '

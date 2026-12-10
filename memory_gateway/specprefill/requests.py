@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 TEXT_PARTS = ('text', 'input_text', 'output_text')
 SAMPLING = ('temperature', 'top_p', 'top_k', 'min_p', 'seed', 'presence_penalty', 'frequency_penalty',
-            'repetition_penalty')
+            'repetition_penalty', 'experimental_speed_projection')
 MAX_STOP = 4
 # Fields the lean engine can't honor: their requests go to native Flash-Next.
 NATIVE_FIELDS = ('logprobs', 'top_logprobs', 'logit_bias', 'functions', 'function_call', 'audio', 'modalities',
@@ -156,6 +156,11 @@ def _sampling(payload):
     for key in SAMPLING:
         value = payload.get(key)
         if value is None:
+            continue
+        if key == 'experimental_speed_projection':
+            if type(value) is not bool:
+                raise ValueError('experimental_speed_projection must be true or false')
+            out[key] = value
             continue
         if key in ('top_k', 'seed'):
             if type(value) is not int:

@@ -1,6 +1,8 @@
 """Capture post-RoPE Q/K rows from the student's six full-attention layers."""
 
 import math
+import re
+import threading
 import time
 
 from .core import importance, select_positions, token_hash, validate_input
@@ -29,6 +31,61 @@ class Student:
         eos = self.model.generation_config.eos_token_id
         self.stop_ids = set(eos if isinstance(eos, list) else [eos])
         self.stop_ids.add(self.tokenizer.eos_token_id)
+        self._gen_lock = threading.Lock()
+
+    def generate_chat(self, messages, max_tokens=256, temperature=0.0, top_p=0.95):
+        """Lightweight chat generation on the resident SpecPrefill student (0 extra VRAM, isolated from CachedStudent)."""
+        torch = self.torch
+        clean = []
+        for m in messages:
+            role = str(m.get("role") or "user")
+            content = m.get("content")
+            if isinstance(content, list):
+                parts = []
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") == "text":
+                        parts.append(str(p.get("text") or ""))
+                    elif isinstance(p, str):
+                        parts.append(p)
+                content = "\n".join(parts)
+            clean.append({"role": role, "content": "" if content is None else str(content)})
+        try:
+            prompt = self.tokenizer.apply_chat_template(
+                clean, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            prompt = self.tokenizer.apply_chat_template(
+                clean, tokenize=False, add_generation_prompt=True
+            )
+        enc = self.tokenizer(prompt, return_tensors="pt")
+        prompt_tokens = int(enc["input_ids"].shape[-1])
+        max_new = max(1, min(int(max_tokens or 256), 1024))
+        gen_kwargs = {
+            "max_new_tokens": max_new,
+            "use_cache": True,
+            "pad_token_id": self.tokenizer.eos_token_id,
+        }
+        if temperature and float(temperature) > 0.0:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = float(temperature)
+            if top_p is not None and 0.0 < float(top_p) < 1.0:
+                gen_kwargs["top_p"] = float(top_p)
+        else:
+            gen_kwargs["do_sample"] = False
+        with self._gen_lock, torch.inference_mode():
+            enc = {k: v.to(self.device) for k, v in enc.items()}
+            out = self.model.generate(**enc, **gen_kwargs)
+            new_ids = out[0][prompt_tokens:].detach().to("cpu")
+            del out, enc
+            if self.device == "cuda":
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        completion_tokens = int(new_ids.shape[0])
+        text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+        # Strip any residual <think>...</think> block if emitted
+        text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, flags=re.DOTALL)
+        finish_reason = "length" if completion_tokens >= max_new else "stop"
+        return text, prompt_tokens, completion_tokens, finish_reason
 
     def trace(self, ids, keep_ratio, lookahead=8, pool_kernel=13, chunk_size=32, return_scores=False):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS

@@ -97,6 +97,45 @@ class NativeResources:
         self.is_inkling = (cfg.get('arch') == 'inkling2_loop'
                            or Path(str(cfg.get('exe', ''))).name.lower().startswith('strata-inkling'))
         self._native = None
+        self.is_qwen4 = cfg.get('arch') == 'qwen4exp_q4_lite'
+        if self.is_qwen4:
+            from serve.server import Vision, engine_args, vision_env
+
+            # The standalone runtime owns its tiers and reuses the active prefix.
+            # Flash-Next's VRAM and session-file protocol does not apply here.
+            self.elastic = None
+            env = child_env(cfg)
+            self.vision = None
+            self.has_vision = False
+            args = list(engine_args(cfg, cfg['exe']))
+            if cfg.get('vision'):
+                vcfg = {k: (os.path.abspath(os.path.join(cfg['cwd'], v))
+                            if k in ('exe', 'mmproj', 'model') and isinstance(v, str) and not os.path.isabs(v) else v)
+                        for k, v in cfg['vision'].items()}
+                self.vision = Vision(vcfg, log=open(log_path, 'a', encoding='utf-8'), env=vision_env(cfg, env))
+                self.has_vision = True
+                if '--vision' not in args:
+                    args.append('--vision')
+            self.engine = StrataEngine(cfg['exe'], args,
+                                       cwd=cfg['cwd'], log=str(log_path), env=env)
+            self.student = self.selector = self.target = self.summarize = None
+            if native_only:
+                return
+            try:
+                descriptor = json.loads((Path(student_path) / 'tokenizer.json').read_text())
+                allowed = compatible_ids(vocab, descriptor)
+                if not allowed:
+                    raise ValueError('Qwen4 and the SpecPrefill student have no shared token IDs')
+                self.student = CachedStudent(Student(student_path, allowed), block=2048 if lean else 1024,
+                                             sparse_keys=sparse_keys if lean else None,
+                                             sparse_rows=sparse_rows if lean else None)
+                self.selector = self.student if lean else AdaptiveSelector(self.student)
+                self.target = NativeTarget(self.engine, stop_ids=(248044, 248046))
+                self.summarize = NativeSummarizer(self.target, self.tok, context_limit=limits.target_context)
+            except BaseException:
+                self.engine.close()
+                raise
+            return
         if self.is_inkling:
             # Inkling-2-Mini runs on its own dedicated shape engine (strata-inkling) with in-process Vision
             # and DFlash 2. The student stays on GPU 0 (parent CUDA_VISIBLE_DEVICES) while strata-inkling
@@ -191,10 +230,11 @@ class NativeResources:
                                                target_tok=self.tok, dialect='inkling')
                 return SpecSession(self.student_tok, self.student, self.target, system=system, limits=limits,
                                    checkpoint=path, target_tok=self.tok, dialect='inkling')
+            dialect = 'qwen4' if self.is_qwen4 else 'qwen'
             if Path(path).exists() or Path(path).with_suffix('.json').exists():
-                return SpecSession.restore(path, self.tok, self.student, self.target)
+                return SpecSession.restore(path, self.tok, self.student, self.target, dialect=dialect)
             return SpecSession(self.tok, self.student, self.target, system=system, limits=limits,
-                               checkpoint=path)
+                               checkpoint=path, dialect=dialect)
         if Path(path).exists() or Path(path).with_suffix('.archive.sqlite3').exists():
             return CompactingSession.restore(path, self.tok, self.selector, self.target, self.summarize,
                                              archive_cache_bytes=self.archive_cache_bytes)
@@ -240,7 +280,7 @@ class NativeResources:
 
     def save_target(self, path):
         """Write the engine's current conversation (a thread's Flash-Next K/V) to a session file."""
-        if getattr(self, 'is_inkling', False):
+        if self.is_qwen4 or getattr(self, 'is_inkling', False):
             return None
         from serve.server import EngineDied, SessionRefused
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -254,7 +294,7 @@ class NativeResources:
 
     def restore_target(self, path):
         """Load a thread's saved Flash-Next K/V, so its next prompt is read from where it stopped."""
-        if getattr(self, 'is_inkling', False):
+        if self.is_qwen4 or getattr(self, 'is_inkling', False):
             return None
         from serve.server import EngineDied, SessionRefused
         if not Path(path).exists():
@@ -285,6 +325,10 @@ class NativeResources:
             # measured with (Strata 0.2 turned it on by default, trimming it instead).
             self._native = strata.Service(self.engine, self.tok, ChatTemplate(self.template_path),
                                           model_name=self.model_name, vision=self.vision, fit_max_tokens=False)
+            if self.is_qwen4:
+                self._native.model_arch = 'qwen4exp_q4_lite'
+                self._native.set_family('qwen4')
+                self._native.config_effort = 'off'
         svc = self._native
         req = {**payload, 'model': svc.model}
         cancel = cancel if cancel is not None else threading.Event()
@@ -296,6 +340,7 @@ class NativeResources:
             return self._native_attempt(svc, req, on_text, cancel)
         from .service import Cancelled
         from .tool_repair import (
+            answer_request,
             repair_request,
             source_request,
             unavailable_tools,
@@ -304,15 +349,19 @@ class NativeResources:
         req = source_request(req)
         discarded_usage = []
         shown = ''  # Text the client already has from a discarded attempt.
-        for attempt in range(2):
+        # Attempt 0 as asked, 1 after a correction, 2 without tools: a second invalid draft (usually a guessed
+        # page address after a good search) answers from what the conversation already holds rather than
+        # failing the whole turn.
+        for attempt in range(3):
             if cancel.is_set():
                 raise Cancelled('The request was cancelled before generation')
             # A repaired attempt is not streamed: its reply is delivered whole, after what was shown.
             held = HeldText(on_text) if on_text and attempt == 0 else None
             result = self._native_attempt(svc, req, held.feed if held else None, cancel)
             message = result['choices'][0]['message']
-            unavailable = unavailable_tools(message, req['tools'])
-            unverified = unverified_fetch_urls(message, req)
+            # The tool-free answer may not call or print any tool, declared or not.
+            unavailable = unavailable_tools(message, req.get('tools') if attempt < 2 else [])
+            unverified = unverified_fetch_urls(message, req) if attempt < 2 else []
             if not unavailable and not unverified:
                 if cancel.is_set():
                     raise Cancelled('The request was cancelled before the reply was delivered')
@@ -333,7 +382,13 @@ class NativeResources:
                 discarded_usage.append(result.get('usage', {}))
                 req = repair_request(req, unavailable, unverified)
                 print('orchid: repairing a native reply with an unavailable tool or undiscovered page URL', file=sys.stderr)
-        raise RuntimeError('Model repeated an invalid tool request after one repair')
+            elif attempt == 1:
+                discarded_usage.append(result.get('usage', {}))
+                req = answer_request(req)
+                print('orchid: invalid tool request again; answering without tools', file=sys.stderr)
+        print('orchid: tool-free answer still requested a tool: ' + json.dumps(
+            {'content': (message.get('content') or '')[:300], 'tool_calls': message.get('tool_calls')})[:600], file=sys.stderr)
+        raise RuntimeError('Model repeated an invalid tool request after one repair and a tool-free answer')
 
     @staticmethod
     def _native_attempt(svc, req, on_text, cancel):

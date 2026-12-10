@@ -67,16 +67,18 @@ class CachedStudent:
 
     def trace(self, ids, keep_ratio=0.30, **kwargs):
         validate_input(ids, self.student.allowed_ids)
-        return trace_chunked(self.student.model, self.student.torch, self.student.stop_ids,
-                             ids, keep_ratio, prefill_block=self.block,
-                             device=self.student.device, prefix_state=self.state,
-                             prefill_window=kwargs.pop('prefill_window', self.prefill_window),
-                             sparse_keys=kwargs.pop('sparse_keys', self.sparse_keys),
-                             **({'sparse_rows': self.sparse_rows} if self.sparse_rows else {}), **kwargs)
+        with self.student._gen_lock:
+            return trace_chunked(self.student.model, self.student.torch, self.student.stop_ids,
+                                 ids, keep_ratio, prefill_block=self.block,
+                                 device=self.student.device, prefix_state=self.state,
+                                 prefill_window=kwargs.pop('prefill_window', self.prefill_window),
+                                 sparse_keys=kwargs.pop('sparse_keys', self.sparse_keys),
+                                 **({'sparse_rows': self.sparse_rows} if self.sparse_rows else {}), **kwargs)
 
     def score(self, ids, **kwargs):
         """One uncached trace that leaves the conversation prefix cache intact."""
         validate_input(ids, self.student.allowed_ids)
-        return trace_chunked(self.student.model, self.student.torch, self.student.stop_ids,
-                             ids, 1.0, prefill_block=self.block,
-                             device=self.student.device, prefix_state=None, **kwargs)
+        with self.student._gen_lock:
+            return trace_chunked(self.student.model, self.student.torch, self.student.stop_ids,
+                                 ids, 1.0, prefill_block=self.block,
+                                 device=self.student.device, prefix_state=None, **kwargs)

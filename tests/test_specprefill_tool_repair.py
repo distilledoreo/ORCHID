@@ -95,11 +95,29 @@ def test_repaired_reply_may_use_a_declared_tool(native):
 
 
 def test_repeat_failure_is_bounded_and_never_streams_markup(native):
-    seen = responses(native, [completion(BAD), completion(BAD)])
+    seen = responses(native, [completion(BAD), completion(BAD), completion(BAD)])
     emitted = []
     with pytest.raises(RuntimeError, match='after one repair'):
         native.native(request(), lambda *value: emitted.append(value))
-    assert len(seen) == 2 and emitted == [('Let me look at your workspace files.\n\n',)]
+    assert len(seen) == 3 and emitted == [('Let me look at your workspace files.\n\n',)]
+
+
+def test_second_invalid_draft_answers_without_tools(native):
+    seen = responses(native, [completion(BAD), completion(BAD), completion('Here is what I found.')])
+    emitted = []
+    result = native.native(request(), lambda *value: emitted.append(value))
+    assert result['choices'][0]['message']['content'] == 'Here is what I found.'
+    assert seen[2]['tool_choice'] == 'none' and 'Nothing else can be looked up' in seen[2]['messages'][0]['content']
+    assert result['orchid_tool_repair']['attempts'] == 3 and len(result['orchid_tool_repair']['discarded_usage']) == 2
+    assert all('<tool_call>' not in ''.join(v[0] for v in emitted) for _ in [0])
+
+
+def test_tool_free_answer_may_not_call_even_a_declared_tool(native):
+    call = [{'id': 'c', 'type': 'function', 'function': {'name': 'web_search', 'arguments': '{"query": "x"}'}}]
+    seen = responses(native, [completion(BAD), completion(BAD), completion(None, call)])
+    with pytest.raises(RuntimeError, match='tool-free answer'):
+        native.native(request())
+    assert len(seen) == 3
 
 
 def test_cancellation_prevents_repair_inference(native):
@@ -209,11 +227,12 @@ def test_url_fragment_does_not_change_the_page_but_path_and_query_do():
         assert unverified_fetch_urls({'tool_calls': [fetch_call(altered)]}, payload) == [altered]
 
 
-def test_repeated_guessed_urls_fail_without_delivering_either_attempt(native):
-    seen = responses(native, [completion(None, [fetch_call(INVENTED)])] * 2)
-    with pytest.raises(RuntimeError, match='after one repair'):
-        native.native(researched_request())
-    assert len(seen) == 2
+def test_repeated_guessed_urls_answer_from_the_search_results(native):
+    seen = responses(native, [completion(None, [fetch_call(INVENTED)])] * 2 + [completion('From the search results: ...')])
+    result = native.native(researched_request())
+    assert len(seen) == 3 and seen[2]['tool_choice'] == 'none'
+    assert result['choices'][0]['message']['content'].startswith('From the search results')
+    assert not result['choices'][0]['message'].get('tool_calls')
 
 
 def test_page_source_instruction_is_present_before_first_attempt_and_keeps_history(native):
@@ -267,3 +286,15 @@ def test_answer_after_a_valid_call_streams_whole(native):
     result = native.native(request(), lambda *value: emitted.append(value))
     assert result['choices'][0]['message']['tool_calls'] == [call]
     assert ''.join(v[0] for v in emitted) == 'Checking the program.'
+
+
+def test_tool_free_answer_sees_tool_history_as_plain_text():
+    from memory_gateway.specprefill.tool_repair import answer_request
+    req = researched_request()
+    req['messages'].insert(0, {'role': 'system', 'content': 'You are FRIDAY.'})
+    out = answer_request(req)
+    assert out['tool_choice'] == 'none' and 'tools' not in out
+    assert all(m['role'] != 'tool' and not m.get('tool_calls') for m in out['messages'])
+    text = json.dumps(out['messages'])
+    assert 'Information found by web_search' in text and 'Used tools' not in text
+    assert out['messages'][0]['content'].startswith('You are FRIDAY.') and 'Nothing else can be looked up' in out['messages'][0]['content']

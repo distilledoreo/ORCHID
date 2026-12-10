@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -390,6 +391,8 @@ class SpecPrefillService:
             self.owner.close()
             raise RuntimeError('SpecPrefill state directory already has an owner') from None
         self.db = sqlite3.connect(self.directory / 'gateway.sqlite3', check_same_thread=False)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA synchronous=NORMAL')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, history TEXT NOT NULL,
                 system TEXT NOT NULL, pending TEXT, growth INTEGER NOT NULL DEFAULT 0);
@@ -1489,6 +1492,44 @@ class SpecPrefillService:
 
     def ready(self):
         return self.resources is not None and not self.warming and not self.closed
+
+    SIDECAR_MODELS = frozenset({'sidecar', 'qwen3.5-0.8b-sidecar', 'qwen3.5-0.8b'})
+
+    def sidecar_student(self):
+        res = self.resources
+        if res is None:
+            return None
+        cs = getattr(res, 'student', None)
+        return getattr(cs, 'student', cs)
+
+    def complete_sidecar(self, payload):
+        """Run a lightweight utility completion on the resident SpecPrefill student (parallel to strata-q4-lite)."""
+        student = self.sidecar_student()
+        if student is None or not hasattr(student, 'generate_chat'):
+            raise RuntimeError('SpecPrefill sidecar student is not loaded')
+        messages = payload.get('messages') or []
+        max_tokens = payload.get('max_tokens') or payload.get('max_completion_tokens') or 256
+        temperature = payload.get('temperature', 0.0)
+        top_p = payload.get('top_p', 0.95)
+        text, ptok, ctok, finish = student.generate_chat(
+            messages, max_tokens=max_tokens, temperature=temperature, top_p=top_p
+        )
+        return {
+            'id': 'chatcmpl-sidecar-' + uuid.uuid4().hex[:16],
+            'object': 'chat.completion',
+            'created': int(time.time()),
+            'model': 'qwen3.5-0.8b-sidecar',
+            'choices': [{
+                'index': 0,
+                'message': {'role': 'assistant', 'content': text},
+                'finish_reason': finish,
+            }],
+            'usage': {
+                'prompt_tokens': ptok,
+                'completion_tokens': ctok,
+                'total_tokens': ptok + ctok,
+            },
+        }
 
     def start_warm_up(self):
         """Load the models in the background, then resume the most recently used thread."""

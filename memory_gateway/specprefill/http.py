@@ -25,6 +25,9 @@ def failure(error, *, request_error=False):
         return 503, {'error': {'type': 'context_capacity_exceeded', 'message': str(error)}}
     if isinstance(error, ValueError) and request_error:
         return 400, {'error': {'type': 'invalid_request_error', 'message': str(error)}}
+    # Unexpected failures were invisible: log the traceback before the generic 503.
+    import sys, traceback
+    traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
     return 503, {'error': {'type': 'specprefill_unavailable', 'message': 'Native SpecPrefill request failed; retry with the same request ID'}}
 
 
@@ -47,6 +50,17 @@ def committer(store, project, thread, rid, parsed, payload):
 
 
 async def handle(request, payload, service, store):
+    req_model = str(payload.get('model') or '').strip().lower()
+    if req_model in getattr(service, 'SIDECAR_MODELS', ()):
+        if getattr(service, 'warming', False):
+            return JSONResponse({'error': {'type': 'warming', 'message': 'The models are loading; retry in a few seconds'}},
+                                status_code=503, headers={'Retry-After': '15'})
+        try:
+            result = await asyncio.to_thread(service.complete_sidecar, payload)
+            return JSONResponse(result)
+        except Exception as error:
+            return JSONResponse({'error': {'type': 'sidecar_unavailable', 'message': str(error)}}, status_code=503)
+
     project = request.headers.get('x-memory-project')
     thread = request.headers.get('x-memory-thread')
     lean = service.options.serves_clients
