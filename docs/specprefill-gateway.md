@@ -140,6 +140,20 @@ covers:
 - `logprobs`, `logit_bias` or `response_format` (JSON);
 - a lean failure before any output reached the client.
 
+Native replies with declared tools are checked before text is delivered, including
+streaming requests. If the model attempts an unavailable tool, the gateway asks it
+once to replan with the original tool definitions. The rejected draft is not sent
+to the client and none of its tool calls execute. Quoted code examples are kept.
+A second unavailable attempt fails the request rather than exposing its markup.
+Replies without tools retain incremental text streaming. A repaired result records
+the discarded attempt's usage in `orchid_tool_repair`.
+
+For `fetch_page`, the address must also appear in user input or completed
+search/page results. Assistant guesses and failed page reads are not source
+links. An invented address triggers the same bounded replan: copy an exact
+returned link or use `web_search` first. The page broker still validates the
+destination independently; source provenance does not authorize other actions.
+
 Native turns don't touch the lean session; the next lean turn ingests
 whatever it missed. A native request must fit the engine's window
 (`CONTEXT_TOKENS`); one that doesn't is a 400 with the reason.
